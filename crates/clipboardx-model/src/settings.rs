@@ -258,6 +258,8 @@ pub struct AppConfig {
     pub hotkey_trigger_mode: HotkeyTriggerMode,
     pub hold_threshold_ms: u64,
     pub paste_mode: PasteActionMode,
+    #[serde(default = "default_true")]
+    pub move_to_top_on_paste: bool,
     #[serde(default)]
     pub blur_behavior: WindowBlurBehavior,
     #[serde(default)]
@@ -336,6 +338,7 @@ impl Default for AppConfig {
             hotkey_trigger_mode: HotkeyTriggerMode::SmartHybrid,
             hold_threshold_ms: 260,
             paste_mode: PasteActionMode::AutoPaste,
+            move_to_top_on_paste: true,
             blur_behavior: WindowBlurBehavior::DockRightCapsule,
             popup_position: WindowPopupPosition::AutoEdge,
             remembered_window_origin: None,
@@ -557,6 +560,7 @@ mod tests {
         assert_eq!(cfg.retention.max_items, 2000);
         assert!(cfg.ignore_confidential_clipboard);
         assert!(cfg.restore_clipboard_after_autofill);
+        assert!(cfg.move_to_top_on_paste);
         assert_eq!(cfg.auto_expire_otp_seconds, 0);
         assert!(cfg.mask_sensitive_preview);
         assert!(!cfg.window_vibrancy);

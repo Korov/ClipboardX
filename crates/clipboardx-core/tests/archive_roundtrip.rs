@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::{Read, Write};
 use std::sync::Arc;
 
 use clipboardx_core::{CbxArchive, ClipboardService, VaultService};
@@ -10,6 +11,79 @@ use clipboardx_storage::{BlobStore, HistoryStore, VaultStore};
 use zeroize::Zeroizing;
 
 struct StubSecretStore;
+
+#[test]
+fn archive_preserves_list_order_and_accepts_legacy_summaries()
+-> Result<(), Box<dyn std::error::Error>> {
+    let key = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+    for legacy in [false, true] {
+        let dir = temp_dir(if legacy { "legacy_order" } else { "list_order" })?;
+        let blobs = BlobStore::new(dir.join("src_blobs"), Zeroizing::new([0x35; 32]))?;
+        let source = HistoryStore::open(&dir.join("src.db"), key, blobs)?;
+        let service = ClipboardService::new(source.clone());
+        let config = AppConfig::default();
+        let mut ids = Vec::new();
+        for (text, timestamp) in [("old item", 100), ("new item", 200)] {
+            let id = service
+                .ingest_event(
+                    CapturedClipboardEvent {
+                        payload: ClipboardPayload::Text {
+                            plain: text.to_owned(),
+                        },
+                        source_app_name: None,
+                        source_app_id: None,
+                        captured_at_ms: timestamp,
+                    },
+                    &config,
+                )?
+                .ok_or("expected history item")?;
+            ids.push(id);
+        }
+        source.record_paste_usage(ids[0], None, 300, true)?;
+        let archive_path = dir.join("backup.cbx");
+        CbxArchive::export_to_path(&archive_path, &source, None, None)?;
+
+        if legacy {
+            let mut zip = zip::ZipArchive::new(fs::File::open(&archive_path)?)?;
+            let mut manifest = Vec::new();
+            zip.by_name("manifest.json")?.read_to_end(&mut manifest)?;
+            let mut payload = Vec::new();
+            zip.by_name("payload.json")?.read_to_end(&mut payload)?;
+            drop(zip);
+            let mut bundle: serde_json::Value = serde_json::from_slice(&payload)?;
+            let items = bundle["history_items"]
+                .as_array_mut()
+                .ok_or("missing history items")?;
+            for item in items {
+                item["summary"]
+                    .as_object_mut()
+                    .ok_or("missing summary")?
+                    .remove("sort_at_ms");
+            }
+            let mut zip = zip::ZipWriter::new(fs::File::create(&archive_path)?);
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("manifest.json", options)?;
+            zip.write_all(&manifest)?;
+            zip.start_file("payload.json", options)?;
+            zip.write_all(&serde_json::to_vec(&bundle)?)?;
+            zip.finish()?;
+        }
+
+        let blobs = BlobStore::new(dir.join("dst_blobs"), Zeroizing::new([0x36; 32]))?;
+        let target = HistoryStore::open(&dir.join("dst.db"), key, blobs)?;
+        CbxArchive::import_from_path(&archive_path, &target, None, None)?;
+        let listed = target.query_summaries(FilterTab::All, None, "", 10)?;
+        assert_eq!(listed.len(), 2);
+        assert_eq!(
+            listed[0].preview_text,
+            if legacy { "new item" } else { "old item" }
+        );
+        assert_eq!(listed[0].sort_at_ms, if legacy { 200 } else { 300 });
+        assert_eq!(listed[0].updated_at_ms, if legacy { 200 } else { 100 });
+        fs::remove_dir_all(dir)?;
+    }
+    Ok(())
+}
 
 impl SecretStore for StubSecretStore {
     fn get_or_create_master_key(&self) -> Result<Zeroizing<Vec<u8>>, StorageError> {

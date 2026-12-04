@@ -174,7 +174,8 @@ pub fn filter_and_rank_candidates_with_context(
     if parsed.free_text.is_empty() {
         filtered.sort_by(|a, b| {
             compare_pin_order(&a.summary, &b.summary)
-                .then_with(|| b.summary.updated_at_ms.cmp(&a.summary.updated_at_ms))
+                .then_with(|| b.summary.sort_at_ms.cmp(&a.summary.sort_at_ms))
+                .then_with(|| b.summary.id.0.cmp(&a.summary.id.0))
         });
         return filtered.into_iter().map(|c| c.summary).collect();
     }
@@ -341,7 +342,8 @@ pub fn filter_and_rank_candidates_with_context(
     scored.sort_by(|a, b| {
         compare_pin_order(&a.1, &b.1)
             .then_with(|| b.0.cmp(&a.0))
-            .then_with(|| b.1.updated_at_ms.cmp(&a.1.updated_at_ms))
+            .then_with(|| b.1.sort_at_ms.cmp(&a.1.sort_at_ms))
+            .then_with(|| b.1.id.0.cmp(&a.1.id.0))
     });
     scored.into_iter().map(|(_, item)| item).collect()
 }
@@ -604,6 +606,7 @@ mod tests {
                 meta_json: "{}".to_owned(),
                 created_at_ms: id,
                 updated_at_ms: id,
+                sort_at_ms: id,
                 match_snippet: None,
             },
             search_text: full.to_owned(),
@@ -612,6 +615,21 @@ mod tests {
             last_pasted_at_ms: None,
             paste_apps_json: "{}".to_owned(),
         }
+    }
+
+    #[test]
+    fn default_ranking_uses_list_order_independently_of_content_time() {
+        let mut old = sample_candidate(1, "old", "old", "");
+        old.summary.sort_at_ms = 10;
+        let new = sample_candidate(2, "new", "new", "");
+        let mut pinned = sample_candidate(3, "pinned", "pinned", "");
+        pinned.summary.pin_order = Some(1);
+        let ranked = filter_and_rank_candidates(vec![new, old, pinned], &parse_query(""));
+        assert_eq!(
+            ranked.iter().map(|s| s.id.0).collect::<Vec<_>>(),
+            vec![3, 1, 2]
+        );
+        assert_eq!(ranked[1].updated_at_ms, 1);
     }
 
     #[test]

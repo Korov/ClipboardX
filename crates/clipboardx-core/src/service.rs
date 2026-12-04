@@ -354,12 +354,15 @@ impl ClipboardService {
         &self,
         id: ClipItemId,
         target_app_name: Option<&str>,
+        move_to_top: bool,
     ) -> Result<(), ClipboardXError> {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        Ok(self.store.record_paste_usage(id, target_app_name, now_ms)?)
+        Ok(self
+            .store
+            .record_paste_usage(id, target_app_name, now_ms, move_to_top)?)
     }
 
     pub fn reclaim_disk_space(&self) -> Result<(), ClipboardXError> {

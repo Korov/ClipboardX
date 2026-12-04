@@ -67,10 +67,12 @@ mod tests {
         let store = ConfigStore::new(dir.join("config.toml"));
         let mut cfg = store.load_or_default().unwrap();
         cfg.retention.max_items = 5000;
+        cfg.move_to_top_on_paste = false;
         store.save(&cfg).unwrap();
 
         let reloaded = store.load_or_default().unwrap();
         assert_eq!(reloaded.retention.max_items, 5000);
+        assert!(!reloaded.move_to_top_on_paste);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -88,5 +90,6 @@ mod tests {
         assert_eq!(partial.retention.max_days, 90);
         assert_eq!(partial.retention.max_items, 2000);
         assert_eq!(partial.vault_timeout_minutes, 10);
+        assert!(partial.move_to_top_on_paste);
     }
 }

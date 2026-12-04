@@ -922,12 +922,30 @@ impl AppRuntime {
         copy_only: bool,
     ) -> Result<(), ClipboardXError> {
         let payload = self.service.load_payload_for_paste(id, plain_text_only)?;
+        self.execute_paste_payload(id, payload, copy_only)
+    }
+
+    /// Copies a history-derived payload, including OCR text or a selected snippet,
+    /// recording usage against its source item before optionally restoring focus and pasting.
+    pub fn execute_paste_payload(
+        &self,
+        id: ClipItemId,
+        payload: ClipboardPayload,
+        copy_only: bool,
+    ) -> Result<(), ClipboardXError> {
         self.platform.write_clipboard(&payload)?;
 
-        let active_app = self.last_foreground_app_name();
-        let _ = self.service.record_paste_usage(id, active_app.as_deref());
-
         let cfg = self.snapshot_config();
+        let active_app = self.last_foreground_app_name();
+        match self
+            .service
+            .record_paste_usage(id, active_app.as_deref(), cfg.move_to_top_on_paste)
+        {
+            Ok(()) if cfg.move_to_top_on_paste => self.notify_ui(UiEvent::HistoryUpdated),
+            Ok(()) => {}
+            Err(err) => tracing::warn!(error = %err, "record history usage failed"),
+        }
+
         let should_auto_paste = !copy_only
             && cfg.paste_mode == PasteActionMode::AutoPaste
             && !self.platform.is_restricted_wayland();
@@ -940,23 +958,6 @@ impl AppRuntime {
         }
 
         Ok(())
-    }
-
-    /// Writes an ad-hoc plain-text string (such as extracted image OCR text on `Shift+Enter`)
-    /// to the OS clipboard and triggers focus restoration + paste when `AutoPaste` is enabled.
-    pub fn execute_raw_text_paste(&self, plain: String) {
-        let payload = clipboardx_model::ClipboardPayload::Text { plain };
-        if let Err(err) = self.platform.write_clipboard(&payload) {
-            tracing::warn!(error = %err, "write raw text payload failed");
-            return;
-        }
-        let cfg = self.snapshot_config();
-        let should_auto_paste =
-            cfg.paste_mode == PasteActionMode::AutoPaste && !self.platform.is_restricted_wayland();
-        if should_auto_paste {
-            let token = self.current_foreground_target();
-            spawn_restore_and_paste(Arc::clone(&self.platform), token, "raw text auto-paste");
-        }
     }
 
     /// Runs vault credential autofill (or single-field paste) off the GPUI render thread

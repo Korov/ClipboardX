@@ -99,11 +99,12 @@ CREATE INDEX IF NOT EXISTS idx_vault_updated ON vault_entries(updated_at DESC);
 INSERT OR REPLACE INTO vault_meta(key, value) VALUES ('version', '1');
 "#;
 
-/// Applies idempotent schema migrations for `history.db` (v1 -> v2).
+/// Applies idempotent schema migrations for `history.db` (v1 -> v3).
 pub fn migrate_history_db(conn: &Connection) -> Result<(), StorageError> {
     conn.execute_batch(HISTORY_SCHEMA_V1)
         .map_err(|err| StorageError::Database(format!("history migration v1 failed: {err}")))?;
-    migrate_history_v2(conn)
+    migrate_history_v2(conn)?;
+    migrate_history_v3(conn)
 }
 
 /// Lossless v2 migration adding independent top-pin ordering and paste frecency telemetry columns.
@@ -171,8 +172,82 @@ fn migrate_history_v2(conn: &Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// Separates persistent list ordering from content timestamps and expiration.
+fn migrate_history_v3(conn: &Connection) -> Result<(), StorageError> {
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|err| StorageError::Database(format!("history migration v3 begin: {err}")))?;
+    let has_sort_at: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('clip_items') WHERE name = 'sort_at')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|err| StorageError::Database(format!("inspect sort_at column: {err}")))?;
+    if !has_sort_at {
+        tx.execute_batch(
+            "ALTER TABLE clip_items ADD COLUMN sort_at INTEGER NOT NULL DEFAULT 0;
+             UPDATE clip_items SET sort_at = updated_at;",
+        )
+        .map_err(|err| StorageError::Database(format!("history migration v3 backfill: {err}")))?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_items_sort_at ON clip_items(sort_at DESC);
+         CREATE INDEX IF NOT EXISTS idx_items_list_order
+             ON clip_items((pin_order IS NULL), pin_order, sort_at DESC, id DESC);
+         INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', '3');",
+    )
+    .map_err(|err| StorageError::Database(format!("history migration v3 indexes: {err}")))?;
+    tx.commit()
+        .map_err(|err| StorageError::Database(format!("history migration v3 commit: {err}")))
+}
+
 /// Applies initial schema migrations for `vault.db`.
 pub fn migrate_vault_db(conn: &Connection) -> Result<(), StorageError> {
     conn.execute_batch(VAULT_SCHEMA_V1)
         .map_err(|err| StorageError::Database(format!("vault migration failed: {err}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v3_backfills_v2_order_and_preserves_later_moves_on_reopen()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(HISTORY_SCHEMA_V1)?;
+        migrate_history_v2(&conn)?;
+        conn.execute_batch(
+            "INSERT INTO clip_items (content_hash, kind, preview_text, search_text, created_at, updated_at)
+             VALUES ('old', 'text', 'old', 'old', 100, 100),
+                    ('new', 'text', 'new', 'new', 200, 200);
+             UPDATE clip_items SET pin_order = 1 WHERE content_hash = 'new';",
+        )?;
+        migrate_history_db(&conn)?;
+        let rows: Vec<(i64, i64, Option<i64>)> = conn
+            .prepare("SELECT updated_at, sort_at, pin_order FROM clip_items ORDER BY id")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        assert_eq!(rows, vec![(100, 100, None), (200, 200, Some(1))]);
+
+        conn.execute(
+            "UPDATE clip_items SET sort_at = 300 WHERE content_hash = 'old'",
+            [],
+        )?;
+        migrate_history_db(&conn)?;
+        let moved: i64 = conn.query_row(
+            "SELECT sort_at FROM clip_items WHERE content_hash = 'old'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(moved, 300);
+        let version: String = conn.query_row(
+            "SELECT value FROM schema_meta WHERE key = 'version'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(version, "3");
+        Ok(())
+    }
 }

@@ -209,6 +209,8 @@ settings:
     paste_mode: "Default Action on Click / Enter"
     paste_auto: "Auto-Paste & Restore Focus"
     paste_copy: "Copy to Clipboard Only"
+    move_to_top_on_paste: "Move Item to Top After Paste"
+    move_to_top_on_paste_sub: "Automatically bump pasted or copied history items to the top (pinned items stay above)"
     blur_behavior: "When Floating Panel Loses Focus"
     blur_capsule: "Right Mini Capsule"
     blur_auto_hide: "Auto-Hide to Tray"

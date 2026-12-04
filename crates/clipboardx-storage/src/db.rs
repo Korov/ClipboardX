@@ -42,6 +42,7 @@ pub struct ImportClipOptions<'a> {
     pub alias: &'a str,
     pub ocr_text: &'a str,
     pub created_at_ms: i64,
+    pub sort_at_ms: Option<i64>,
 }
 
 /// Candidate row returned for full-text, pinyin, regex, frecency, and fuzzy search ranking.
@@ -119,6 +120,7 @@ impl HistoryStore {
     /// preserving `is_pinned`, `group_id`, `alias`, and `ocr_text`.
     pub fn upsert_item(&self, rec: &NewClipRecord) -> Result<ClipItemId, StorageError> {
         let conn = self.lock_conn()?;
+        let sort_at = next_sort_at(&conn, rec.timestamp_ms)?;
         let existing_id: Option<i64> = conn
             .query_row(
                 "SELECT id FROM clip_items WHERE content_hash = ?1",
@@ -132,11 +134,18 @@ impl HistoryStore {
             conn.execute(
                 "UPDATE clip_items
                  SET updated_at = ?1,
+                     sort_at = ?5,
                      use_count = use_count + 1,
                      source_app_name = COALESCE(?2, source_app_name),
                      source_app_id = COALESCE(?3, source_app_id)
                  WHERE id = ?4",
-                params![rec.timestamp_ms, rec.source_app_name, rec.source_app_id, id],
+                params![
+                    rec.timestamp_ms,
+                    rec.source_app_name,
+                    rec.source_app_id,
+                    id,
+                    sort_at
+                ],
             )
             .map_err(|err| StorageError::Database(format!("dedup bump failed: {err}")))?;
             return Ok(ClipItemId(id));
@@ -147,8 +156,8 @@ impl HistoryStore {
                 content_hash, kind, detected_subtype, detected_lang,
                 preview_text, search_text, pinyin_index,
                 payload_inline, blob_ref, thumb_ref, meta_json,
-                source_app_name, source_app_id, byte_size, created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)",
+                source_app_name, source_app_id, byte_size, created_at, updated_at, sort_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15, ?16)",
             params![
                 rec.content_hash,
                 rec.kind.as_str(),
@@ -165,6 +174,7 @@ impl HistoryStore {
                 rec.source_app_id,
                 rec.byte_size as i64,
                 rec.timestamp_ms,
+                sort_at,
             ],
         )
         .map_err(|err| StorageError::Database(format!("insert clip item failed: {err}")))?;
@@ -291,12 +301,12 @@ impl HistoryStore {
             "SELECT c.id, c.content_hash, c.kind, c.detected_subtype, c.detected_lang,
                     c.preview_text, c.alias, c.ocr_text, c.thumb_ref, c.source_app_name,
                     c.is_pinned, c.group_id, c.use_count, c.byte_size, c.meta_json,
-                    c.created_at, c.updated_at, c.pin_order,
+                    c.created_at, c.updated_at, c.pin_order, c.sort_at,
                     c.search_text, c.pinyin_index,
                     c.paste_count, c.last_pasted_at, c.paste_apps_json
              FROM clip_items c
              {where_sql}
-             ORDER BY (c.pin_order IS NULL) ASC, c.pin_order ASC, c.updated_at DESC
+             ORDER BY (c.pin_order IS NULL) ASC, c.pin_order ASC, c.sort_at DESC, c.id DESC
              LIMIT ?{limit_idx}"
         );
 
@@ -307,11 +317,11 @@ impl HistoryStore {
         let rows = stmt
             .query_map(rusqlite::params_from_iter(bind_vals), |row| {
                 let summary = map_summary_row(row)?;
-                let search_text: String = row.get(18)?;
-                let pinyin_index: String = row.get(19)?;
-                let paste_count: i64 = row.get(20)?;
-                let last_pasted_at_ms: Option<i64> = row.get(21)?;
-                let paste_apps_json: String = row.get(22)?;
+                let search_text: String = row.get(19)?;
+                let pinyin_index: String = row.get(20)?;
+                let paste_count: i64 = row.get(21)?;
+                let last_pasted_at_ms: Option<i64> = row.get(22)?;
+                let paste_apps_json: String = row.get(23)?;
                 Ok(SearchCandidate {
                     summary,
                     search_text,
@@ -347,7 +357,7 @@ impl HistoryStore {
                 "SELECT id, content_hash, kind, detected_subtype, detected_lang,
                         preview_text, alias, ocr_text, thumb_ref, source_app_name,
                         is_pinned, group_id, use_count, byte_size, meta_json,
-                        created_at, updated_at, pin_order,
+                        created_at, updated_at, pin_order, sort_at,
                         search_text, payload_inline, blob_ref
                  FROM clip_items
                  WHERE id = ?1",
@@ -357,9 +367,9 @@ impl HistoryStore {
         let item = stmt
             .query_row(params![id.0], |row| {
                 let summary = map_summary_row(row)?;
-                let full_text: String = row.get(18)?;
-                let payload_inline: Option<String> = row.get(19)?;
-                let blob_ref: Option<String> = row.get(20)?;
+                let full_text: String = row.get(19)?;
+                let payload_inline: Option<String> = row.get(20)?;
+                let blob_ref: Option<String> = row.get(21)?;
                 Ok(ClipItem {
                     summary,
                     full_text,
@@ -536,12 +546,13 @@ impl HistoryStore {
         Ok(ids.into_iter().map(ClipItemId).collect())
     }
 
-    /// Records a paste invocation for frecency and per-app contextual search ranking.
+    /// Records history usage and optionally moves the item ahead of other unpinned items.
     pub fn record_paste_usage(
         &self,
         id: ClipItemId,
         target_app_name: Option<&str>,
         now_ms: i64,
+        move_to_top: bool,
     ) -> Result<(), StorageError> {
         let conn = self.lock_conn()?;
         let current_apps_json: Option<String> = conn
@@ -558,13 +569,19 @@ impl HistoryStore {
         };
 
         let next_apps_json = update_paste_apps_json(&existing_json, target_app_name);
+        let sort_at = if move_to_top {
+            Some(next_sort_at(&conn, now_ms)?)
+        } else {
+            None
+        };
         conn.execute(
             "UPDATE clip_items
              SET paste_count = paste_count + 1,
                  last_pasted_at = ?1,
-                 paste_apps_json = ?2
+                 paste_apps_json = ?2,
+                 sort_at = COALESCE(?4, sort_at)
              WHERE id = ?3",
-            params![now_ms, next_apps_json, id.0],
+            params![now_ms, next_apps_json, id.0, sort_at],
         )
         .map_err(|err| StorageError::Database(format!("record_paste_usage update: {err}")))?;
         Ok(())
@@ -591,6 +608,7 @@ impl HistoryStore {
     ) -> Result<ClipItemId, StorageError> {
         let (old_blob, duplicate_id): (Option<String>, Option<i64>) = {
             let conn = self.lock_conn()?;
+            let sort_at = next_sort_at(&conn, rec.timestamp_ms)?;
             let old_blob: Option<String> = conn
                 .query_row(
                     "SELECT blob_ref FROM clip_items WHERE id = ?1",
@@ -612,8 +630,8 @@ impl HistoryStore {
 
             if let Some(dup_id) = duplicate_id {
                 conn.execute(
-                    "UPDATE clip_items SET updated_at = ?1, use_count = use_count + 1 WHERE id = ?2",
-                    params![rec.timestamp_ms, dup_id],
+                    "UPDATE clip_items SET updated_at = ?1, sort_at = ?3, use_count = use_count + 1 WHERE id = ?2",
+                    params![rec.timestamp_ms, dup_id, sort_at],
                 )
                 .map_err(|err| StorageError::Database(format!("bump dup item failed: {err}")))?;
                 conn.execute("DELETE FROM clip_items WHERE id = ?1", params![id.0])
@@ -634,7 +652,8 @@ impl HistoryStore {
                          blob_ref = ?9,
                          meta_json = ?10,
                          byte_size = ?11,
-                         updated_at = ?12
+                         updated_at = ?12,
+                         sort_at = ?14
                      WHERE id = ?13",
                     params![
                         rec.content_hash,
@@ -650,6 +669,7 @@ impl HistoryStore {
                         rec.byte_size as i64,
                         rec.timestamp_ms,
                         id.0,
+                        sort_at,
                     ],
                 )
                 .map_err(|err| {
@@ -817,19 +837,19 @@ impl HistoryStore {
                 "SELECT id, content_hash, kind, detected_subtype, detected_lang,
                         preview_text, alias, ocr_text, thumb_ref, source_app_name,
                         is_pinned, group_id, use_count, byte_size, meta_json,
-                        created_at, updated_at, pin_order,
+                        created_at, updated_at, pin_order, sort_at,
                         search_text, payload_inline, blob_ref
                  FROM clip_items
-                 ORDER BY (pin_order IS NULL) ASC, pin_order ASC, updated_at ASC",
+                 ORDER BY (pin_order IS NULL) ASC, pin_order ASC, sort_at ASC, id ASC",
             )
             .map_err(|err| StorageError::Database(format!("export prepare failed: {err}")))?;
 
         let rows = stmt
             .query_map([], |row| {
                 let summary = map_summary_row(row)?;
-                let full_text: String = row.get(18)?;
-                let payload_inline: Option<String> = row.get(19)?;
-                let blob_ref: Option<String> = row.get(20)?;
+                let full_text: String = row.get(19)?;
+                let payload_inline: Option<String> = row.get(20)?;
+                let blob_ref: Option<String> = row.get(21)?;
                 Ok(ClipItem {
                     summary,
                     full_text,
@@ -868,6 +888,7 @@ impl HistoryStore {
                 alias,
                 ocr_text,
                 created_at_ms,
+                sort_at_ms: None,
             },
         )
     }
@@ -917,8 +938,8 @@ impl HistoryStore {
                 preview_text, search_text, pinyin_index, ocr_text, alias,
                 payload_inline, blob_ref, thumb_ref, meta_json,
                 source_app_name, source_app_id, is_pinned, pin_order, group_id,
-                byte_size, created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+                byte_size, created_at, updated_at, sort_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
             params![
                 rec.content_hash,
                 rec.kind.as_str(),
@@ -941,6 +962,7 @@ impl HistoryStore {
                 rec.byte_size as i64,
                 opts.created_at_ms,
                 rec.timestamp_ms,
+                opts.sort_at_ms.unwrap_or(rec.timestamp_ms),
             ],
         )
         .map_err(|err| StorageError::Database(format!("import insert failed: {err}")))?;
@@ -1197,6 +1219,20 @@ fn rewrite_pin_orders_tx(tx: &Transaction<'_>, ordered_ids: &[i64]) -> Result<()
     Ok(())
 }
 
+fn next_sort_at(conn: &Connection, now_ms: i64) -> Result<i64, StorageError> {
+    // Keep consecutive moves ordered when timestamps tie or the system clock moves backwards.
+    let latest: Option<i64> = conn
+        .query_row("SELECT MAX(sort_at) FROM clip_items", [], |row| row.get(0))
+        .map_err(|err| StorageError::Database(format!("read latest sort_at: {err}")))?;
+    match latest {
+        Some(latest) => latest
+            .checked_add(1)
+            .map(|next| next.max(now_ms))
+            .ok_or_else(|| StorageError::Database("history sort_at overflow".to_owned())),
+        None => Ok(now_ms),
+    }
+}
+
 fn update_paste_apps_json(existing_json: &str, target_app_name: Option<&str>) -> String {
     let mut counts: HashMap<String, u32> = serde_json::from_str(existing_json).unwrap_or_default();
     if let Some(app) = target_app_name.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1241,6 +1277,7 @@ fn map_summary_row(row: &Row<'_>) -> rusqlite::Result<ClipSummary> {
         meta_json: row.get(14)?,
         created_at_ms: row.get(15)?,
         updated_at_ms: row.get(16)?,
+        sort_at_ms: row.get(18)?,
         match_snippet: None,
     })
 }

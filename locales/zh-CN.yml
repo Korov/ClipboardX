@@ -209,6 +209,8 @@ settings:
     paste_mode: "单击条目或按 Enter 的默认行为"
     paste_auto: "无感归还焦点并自动直贴上屏"
     paste_copy: "仅写回剪贴板（手动 Ctrl+V）"
+    move_to_top_on_paste: "粘贴后移至列表顶部"
+    move_to_top_on_paste_sub: "粘贴或复制历史条目后，自动将其提到最新位置（不影响置顶项）"
     blur_behavior: "失去焦点时的悬浮窗行为"
     blur_capsule: "贴右迷你胶囊"
     blur_auto_hide: "自动隐藏至托盘"

@@ -125,7 +125,7 @@ fn pin_ordering_compaction_moves_and_eviction_exemption() -> TestResult {
 }
 
 #[test]
-fn lossless_v1_to_v2_migration_paste_usage_and_disk_reclaim() -> TestResult {
+fn lossless_v1_to_v3_migration_paste_usage_and_disk_reclaim() -> TestResult {
     let dir = temp_dir("v1_migrate")?;
     let db_path = dir.join("history.db");
     let keys = CryptoKeys::derive_from_master(&[0x44u8; 32])?;
@@ -181,7 +181,7 @@ fn lossless_v1_to_v2_migration_paste_usage_and_disk_reclaim() -> TestResult {
         )?;
     }
 
-    // Reopen through HistoryStore -> lossless v2 migration runs automatically.
+    // Reopen through HistoryStore -> lossless migrations run automatically.
     let blobs = BlobStore::new(dir.join("blobs"), keys.blob_key)?;
     let store = HistoryStore::open(&db_path, &keys.db_key_hex, blobs)?;
 
@@ -191,11 +191,12 @@ fn lossless_v1_to_v2_migration_paste_usage_and_disk_reclaim() -> TestResult {
     assert_eq!(candidates[0].summary.pin_order, None);
     assert_eq!(candidates[0].paste_count, 0);
     assert_eq!(candidates[0].paste_apps_json, "{}");
+    assert_eq!(candidates[0].summary.sort_at_ms, 100);
 
     let legacy_id = candidates[0].summary.id;
-    store.record_paste_usage(legacy_id, Some("VSCode"), 5_000)?;
-    store.record_paste_usage(legacy_id, Some("vscode"), 6_000)?;
-    store.record_paste_usage(legacy_id, Some("Terminal"), 7_000)?;
+    store.record_paste_usage(legacy_id, Some("VSCode"), 5_000, false)?;
+    store.record_paste_usage(legacy_id, Some("vscode"), 6_000, false)?;
+    store.record_paste_usage(legacy_id, Some("Terminal"), 7_000, false)?;
 
     let updated = store.query_search_candidates(FilterTab::All, None, "", false, 10)?;
     assert_eq!(updated[0].paste_count, 3);
@@ -209,6 +210,131 @@ fn lossless_v1_to_v2_migration_paste_usage_and_disk_reclaim() -> TestResult {
     store.reclaim_disk_space()?;
 
     let _ = fs::remove_dir_all(dir);
+    Ok(())
+}
+
+#[test]
+fn paste_moves_to_top_without_changing_content_age_or_pinned_order() -> TestResult {
+    let dir = temp_dir("paste_move")?;
+    let keys = CryptoKeys::derive_from_master(&[0x51u8; 32])?;
+    let db_path = dir.join("history.db");
+    let blobs = BlobStore::new(dir.join("blobs"), keys.blob_key.clone())?;
+    let store = HistoryStore::open(&db_path, &keys.db_key_hex, blobs)?;
+    let old = store.upsert_item(&make_text_record("old", 100))?;
+    let new = store.upsert_item(&make_text_record("new", 200))?;
+    let pinned_a = store.upsert_item(&make_text_record("pinned a", 300))?;
+    let pinned_b = store.upsert_item(&make_text_record("pinned b", 400))?;
+    store.pin_item(pinned_b)?;
+    store.pin_item(pinned_a)?;
+
+    store.record_paste_usage(old, Some("Editor"), 500, true)?;
+    store.record_paste_usage(pinned_a, None, 600, true)?;
+    let listed = store.query_summaries(FilterTab::All, None, "", 10)?;
+    assert_eq!(
+        listed.iter().map(|s| s.id).collect::<Vec<_>>(),
+        vec![pinned_b, pinned_a, old, new]
+    );
+    assert_eq!(listed[2].created_at_ms, 100);
+    assert_eq!(listed[2].updated_at_ms, 100);
+    assert_eq!(listed[2].sort_at_ms, 500);
+    assert_eq!(store.list_pinned_ids()?, vec![pinned_b, pinned_a]);
+    let usage = store.query_search_candidates(FilterTab::All, None, "old", false, 1)?;
+    assert_eq!(usage[0].paste_count, 1);
+    assert_eq!(usage[0].last_pasted_at_ms, Some(500));
+
+    drop(store);
+    let blobs = BlobStore::new(dir.join("blobs"), keys.blob_key)?;
+    let reopened = HistoryStore::open(&db_path, &keys.db_key_hex, blobs)?;
+    assert_eq!(
+        reopened.query_summaries(FilterTab::All, None, "", 10)?,
+        listed
+    );
+    drop(reopened);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn disabled_move_keeps_order_and_does_not_undo_previous_moves() -> TestResult {
+    let dir = temp_dir("paste_no_move")?;
+    let keys = CryptoKeys::derive_from_master(&[0x52u8; 32])?;
+    let blobs = BlobStore::new(dir.join("blobs"), keys.blob_key)?;
+    let store = HistoryStore::open(&dir.join("history.db"), &keys.db_key_hex, blobs)?;
+    let old = store.upsert_item(&make_text_record("old", 100))?;
+    let new = store.upsert_item(&make_text_record("new", 200))?;
+    let before = store.query_summaries(FilterTab::All, None, "", 10)?;
+    store.record_paste_usage(old, None, 500, false)?;
+    assert_eq!(store.query_summaries(FilterTab::All, None, "", 10)?, before);
+
+    store.record_paste_usage(old, None, 600, true)?;
+    let moved = store.query_summaries(FilterTab::All, None, "", 10)?;
+    assert_eq!(
+        moved.iter().map(|s| s.id).collect::<Vec<_>>(),
+        vec![old, new]
+    );
+    store.record_paste_usage(new, None, 700, false)?;
+    assert_eq!(store.query_summaries(FilterTab::All, None, "", 10)?, moved);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn capture_and_edit_stay_newest_after_same_millisecond_moves_and_clock_rollback() -> TestResult {
+    let dir = temp_dir("sort_monotonic")?;
+    let keys = CryptoKeys::derive_from_master(&[0x53u8; 32])?;
+    let blobs = BlobStore::new(dir.join("blobs"), keys.blob_key)?;
+    let store = HistoryStore::open(&dir.join("history.db"), &keys.db_key_hex, blobs)?;
+    let a = store.upsert_item(&make_text_record("a", 1_000))?;
+    let b = store.upsert_item(&make_text_record("b", 1_000))?;
+    store.record_paste_usage(a, None, 1_000, true)?;
+    store.record_paste_usage(b, None, 500, true)?;
+    assert_eq!(store.get_item(b)?.summary.sort_at_ms, 1_003);
+    assert_eq!(store.get_item(b)?.summary.updated_at_ms, 1_000);
+
+    assert_eq!(store.upsert_item(&make_text_record("a", 500))?, a);
+    assert_eq!(store.query_summaries(FilterTab::All, None, "", 1)?[0].id, a);
+    store.update_text_record(b, &make_text_record("edited b", 400))?;
+    assert_eq!(store.query_summaries(FilterTab::All, None, "", 1)?[0].id, b);
+    let c = store.upsert_item(&make_text_record("c", 300))?;
+    assert_eq!(store.query_summaries(FilterTab::All, None, "", 1)?[0].id, c);
+    assert_eq!(store.update_text_record(c, &make_text_record("a", 200))?, a);
+    assert_eq!(store.query_summaries(FilterTab::All, None, "", 1)?[0].id, a);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn moving_items_does_not_extend_retention_or_otp_expiration() -> TestResult {
+    let dir = temp_dir("sort_expiration")?;
+    let keys = CryptoKeys::derive_from_master(&[0x54u8; 32])?;
+    let blobs = BlobStore::new(dir.join("blobs"), keys.blob_key)?;
+    let store = HistoryStore::open(&dir.join("history.db"), &keys.db_key_hex, blobs)?;
+    let day = 86_400_000;
+    let mut otp = make_text_record("verification 123456", day);
+    otp.meta_json = r#"{"is_otp":true}"#.to_owned();
+    let otp_id = store.upsert_item(&otp)?;
+    let old = store.upsert_item(&make_text_record("old", day))?;
+    let recent = store.upsert_item(&make_text_record("recent", 3 * day))?;
+    store.record_paste_usage(otp_id, None, 4 * day, true)?;
+    store.record_paste_usage(old, None, 4 * day, true)?;
+    assert_eq!(store.purge_expired_otp(2 * day)?, 1);
+    assert!(store.get_item(otp_id).is_err());
+    assert_eq!(
+        store.prune_retention(
+            &RetentionPolicy {
+                max_days: 2,
+                max_items: 0,
+                ..RetentionPolicy::default()
+            },
+            4 * day
+        )?,
+        1
+    );
+    assert_eq!(
+        store.query_summaries(FilterTab::All, None, "", 10)?[0].id,
+        recent
+    );
+    fs::remove_dir_all(dir)?;
     Ok(())
 }
 

@@ -526,7 +526,20 @@ impl HoverPreviewPopupView {
         cx: &mut Context<'_, Self>,
     ) {
         let payload = ClipboardPayload::Text { plain: text };
-        let _ = PlatformBridge::write_clipboard(self.runtime.platform.as_ref(), &payload);
+        let result = match &self.spec.content {
+            HoverPreviewContent::Clip { item, .. } => {
+                self.runtime
+                    .execute_paste_payload(item.summary.id, payload, true)
+            }
+            HoverPreviewContent::Vault(_) => {
+                PlatformBridge::write_clipboard(self.runtime.platform.as_ref(), &payload)
+                    .map_err(Into::into)
+            }
+        };
+        if let Err(err) = result {
+            tracing::warn!(error = %err, "hover preview copy failed");
+            return;
+        }
         let key_shared: SharedString = key.into();
         self.copied_feedback = Some((key_shared, Instant::now()));
         cx.notify();
@@ -2011,6 +2024,7 @@ mod tests {
                 group_id: None,
                 created_at_ms: 0,
                 updated_at_ms: 0,
+                sort_at_ms: 0,
                 meta_json: "{}".to_owned(),
                 use_count: 1,
                 thumb_ref: None,

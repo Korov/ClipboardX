@@ -252,6 +252,9 @@ pub struct ClipSummary {
     pub meta_json: String,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    /// List ordering only; independent of content timestamps and expiration.
+    #[serde(default)]
+    pub sort_at_ms: i64,
     /// Optional context snippet around a deep full-text or regex match beyond `preview_text`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub match_snippet: Option<String>,

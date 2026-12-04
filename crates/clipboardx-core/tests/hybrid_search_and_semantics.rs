@@ -57,6 +57,7 @@ fn candidate(
             meta_json: "{}".to_owned(),
             created_at_ms: 10_000,
             updated_at_ms: 10_000,
+            sort_at_ms: 10_000,
             match_snippet: None,
         },
         search_text: full.to_owned(),
@@ -164,6 +165,40 @@ fn hybrid_ranking_respects_pin_priority_field_weights_frecency_and_active_app() 
         },
     );
     assert_eq!(ranked_ctx[0].id, ClipItemId(20));
+}
+
+#[test]
+fn moved_history_survives_candidate_limit_and_business_ranking() -> TestResult {
+    let (dir, svc) = make_service("move_to_top")?;
+    let cfg = AppConfig::default();
+    let mut ids = Vec::new();
+    for timestamp in 1..=6 {
+        let id = svc
+            .ingest_event(
+                CapturedClipboardEvent {
+                    payload: ClipboardPayload::Text {
+                        plain: format!("history item {timestamp}"),
+                    },
+                    source_app_name: Some("Editor".to_owned()),
+                    source_app_id: None,
+                    captured_at_ms: timestamp * 1_000,
+                },
+                &cfg,
+            )?
+            .ok_or("expected history item")?;
+        ids.push(id);
+    }
+    svc.record_paste_usage(ids[0], Some("Editor"), true)?;
+    let listed = svc.query_summaries(FilterTab::All, None, "", false, 1)?;
+    assert_eq!(listed[0].id, ids[0]);
+    assert_eq!(listed[0].updated_at_ms, 1_000);
+    svc.record_paste_usage(ids[1], None, false)?;
+    assert_eq!(
+        svc.query_summaries(FilterTab::All, None, "", false, 1)?,
+        listed
+    );
+    fs::remove_dir_all(dir)?;
+    Ok(())
 }
 
 #[test]

@@ -2,7 +2,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use clipboardx_model::{ClipItem, ClipKind, ClipboardPayload, PlatformBridge, SmartSubtype};
+use clipboardx_model::{ClipItem, ClipKind, ClipboardPayload, SmartSubtype};
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -445,7 +445,11 @@ impl PinStickerView {
 
     fn copy_plain_snippet(&mut self, text: String, cx: &mut Context<'_, Self>) {
         let payload = ClipboardPayload::Text { plain: text };
-        if PlatformBridge::write_clipboard(self.runtime.platform.as_ref(), &payload).is_ok() {
+        if self
+            .runtime
+            .execute_paste_payload(self.payload.item.summary.id, payload, true)
+            .is_ok()
+        {
             self.set_copied_toast(t!("pin.copied").to_string(), cx);
         }
     }
@@ -1505,6 +1509,7 @@ mod tests {
                 meta_json: "{}".to_owned(),
                 created_at_ms: 0,
                 updated_at_ms: 0,
+                sort_at_ms: 0,
                 match_snippet: None,
             },
             full_text: text.to_owned(),

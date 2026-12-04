@@ -362,6 +362,7 @@ impl CbxArchive {
                     alias: &item.summary.alias,
                     ocr_text: &item.summary.ocr_text,
                     created_at_ms: item.summary.created_at_ms,
+                    sort_at_ms: Some(item.summary.sort_at_ms.max(item.summary.updated_at_ms)),
                 },
             )?;
             if inserted {

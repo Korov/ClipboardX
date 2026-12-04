@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use clipboardx_core::inspector::parse_data_image_uri;
 use clipboardx_model::{
     ClipItem, ClipItemId, ClipKind, ClipSummary, ClipboardPayload, FilterTab, Group, GroupId,
-    HotkeyKeyDecision, LayoutSpec, PinMoveDirection, PlatformBridge, SmartSubtype, VaultEntry,
-    VaultEntryId, VaultUnlockPolicy,
+    HotkeyKeyDecision, LayoutSpec, PinMoveDirection, SmartSubtype, VaultEntry, VaultEntryId,
+    VaultUnlockPolicy,
 };
 use clipboardx_platform::{
     AutofillAction, NativeDragData, is_cursor_over_own_window, is_native_drag_active,
@@ -136,7 +136,10 @@ enum ContextMenuAction {
         id: ClipItemId,
         direction: PinMoveDirection,
     },
-    ClipCopyOcr(String),
+    ClipCopyOcr {
+        id: ClipItemId,
+        text: String,
+    },
     ClipToggleFavorite(ClipItemId),
     ClipEditAlias,
     ClipAssignGroup,
@@ -550,6 +553,12 @@ impl HistoryPanel {
 
     fn refresh_items_with_scroll(&mut self, cx: &mut Context<'_, Self>, reset_scroll: bool) {
         let prev_scroll = self.list_state.logical_scroll_top();
+        let selected_clip_id = self
+            .active_index
+            .and_then(|index| match self.rows.get(index) {
+                Some(RowEntry::Clip(summary)) => Some(summary.id),
+                _ => None,
+            });
         let cfg = self.runtime.snapshot_config();
         let tab = self.active_tab;
         let query = self.search_query.clone();
@@ -653,6 +662,18 @@ impl HistoryPanel {
                 (self.on_request)(PanelRequest::HoverPreview(None));
             }
         } else {
+            if !reset_scroll
+                && let Some(id) = selected_clip_id
+                && let Some(index) = self
+                    .rows
+                    .iter()
+                    .position(|row| matches!(row, RowEntry::Clip(summary) if summary.id == id))
+                && self.active_index != Some(index)
+            {
+                self.active_index = Some(index);
+                self.context_menu = None;
+                self.list_state.scroll_to_reveal_item(index);
+            }
             if let Some(menu) = &self.context_menu
                 && menu.row_index >= self.rows.len()
             {
@@ -1058,8 +1079,15 @@ impl HistoryPanel {
         match row {
             RowEntry::Clip(summary) => {
                 if shift && summary.kind == ClipKind::Image && !summary.ocr_text.trim().is_empty() {
-                    self.runtime
-                        .execute_raw_text_paste(summary.ocr_text.trim().to_owned());
+                    let payload = ClipboardPayload::Text {
+                        plain: summary.ocr_text.trim().to_owned(),
+                    };
+                    if let Err(err) = self
+                        .runtime
+                        .execute_paste_payload(summary.id, payload, false)
+                    {
+                        tracing::warn!(error = %err, "OCR paste execution failed");
+                    }
                     (self.on_request)(PanelRequest::AfterPaste);
                     return;
                 }
@@ -3218,9 +3246,9 @@ impl HistoryPanel {
             ContextMenuAction::ClipMovePinned { id, direction } => {
                 self.move_pinned_and_follow(id, direction, cx);
             }
-            ContextMenuAction::ClipCopyOcr(ocr_text) => {
-                let payload = ClipboardPayload::Text { plain: ocr_text };
-                let _ = PlatformBridge::write_clipboard(self.runtime.platform.as_ref(), &payload);
+            ContextMenuAction::ClipCopyOcr { id, text } => {
+                let payload = ClipboardPayload::Text { plain: text };
+                let _ = self.runtime.execute_paste_payload(id, payload, true);
                 cx.notify();
             }
             ContextMenuAction::ClipToggleFavorite(id) => {
@@ -3604,6 +3632,7 @@ impl HistoryPanel {
         let runtime_copy = Rc::clone(&self.runtime);
         let on_req_copy = Rc::clone(&self.on_request);
         let runtime_snippet = Rc::clone(&self.runtime);
+        let snippet_item_id = self.selected_item.as_ref().map(|item| item.summary.id);
         let runtime_ocr = Rc::clone(&self.runtime);
         let runtime_pin = Rc::clone(&self.runtime);
         let runtime_del = Rc::clone(&self.runtime);
@@ -3636,9 +3665,14 @@ impl HistoryPanel {
                 if was_blind_drag_consumed() {
                     return;
                 }
+                let Some(id) = snippet_item_id else {
+                    return;
+                };
                 let payload = ClipboardPayload::Text { plain: text };
-                let _ =
-                    PlatformBridge::write_clipboard(runtime_snippet.platform.as_ref(), &payload);
+                if let Err(err) = runtime_snippet.execute_paste_payload(id, payload, true) {
+                    tracing::warn!(error = %err, "preview snippet copy failed");
+                    return;
+                }
                 let _ = weak_snippet.update(cx, |panel, cx| {
                     panel.record_copied_feedback(key.to_string(), cx);
                 });
@@ -5011,7 +5045,10 @@ fn build_context_menu_items(row: &RowEntry) -> Vec<ContextMenuItem> {
                     icon: IconName::ScanText,
                     label: t!("context_menu.copy_ocr").to_string(),
                     tone: ContextMenuTone::AccentPurple,
-                    action: ContextMenuAction::ClipCopyOcr(ocr_text.to_owned()),
+                    action: ContextMenuAction::ClipCopyOcr {
+                        id,
+                        text: ocr_text.to_owned(),
+                    },
                 });
             }
             items.push(ContextMenuItem {
@@ -5341,6 +5378,7 @@ mod tests {
             meta_json: String::new(),
             created_at_ms: 1_700_000_000_000,
             updated_at_ms: 1_700_000_000_000,
+            sort_at_ms: 1_700_000_000_000,
             match_snippet: None,
         }
     }
